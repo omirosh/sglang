@@ -57,6 +57,46 @@ class TestQwen35GdnOnlineMxfp4(CustomTestCase):
                 rel = ((y.float() - ref).norm() / ref.norm()).item()
                 self.assertLess(rel, 1e-2)
 
+    def test_weight_update_requantizes_in_place(self):
+        from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
+            AiterMxfp4OnlineLinearMethod,
+        )
+        from sglang.srt.model_loader.loader import DefaultModelLoader
+        from sglang.srt.model_loader.weight_utils import default_weight_loader
+
+        def quantized_layer(w):
+            layer = torch.nn.Module()
+            layer.weight = torch.nn.Parameter(w, requires_grad=False)
+            layer.weight.weight_loader = default_weight_loader
+            layer.quant_method = AiterMxfp4OnlineLinearMethod()
+            layer.quant_method.process_weights_after_loading(layer)
+            return layer
+
+        device = torch.device("cuda")
+        n, k = SHAPES[0]
+        w_old, w_new = (
+            torch.randn(n, k, device=device, dtype=torch.bfloat16) * 0.02
+            for _ in range(2)
+        )
+        layer = quantized_layer(w_old)
+        ptrs = (layer.weight.data_ptr(), layer.weight_scale.data_ptr())
+
+        # begin_weight_update, load_weights and end_weight_update of a weight sync.
+        DefaultModelLoader.restore_weights_before_loading(layer, device)
+        layer.weight.weight_loader(layer.weight, w_new)
+        DefaultModelLoader.postprocess_weights(layer, device)
+
+        # CUDA graphs captured at startup read these buffers.
+        self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), ptrs)
+        x = torch.randn(16, k, device=device, dtype=torch.bfloat16)
+        ref = quantized_layer(w_new.clone())
+        torch.testing.assert_close(
+            layer.quant_method.apply(layer, x),
+            ref.quant_method.apply(ref, x),
+            rtol=0,
+            atol=0,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

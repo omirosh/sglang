@@ -981,6 +981,9 @@ class AiterMxfp4OnlineLinearMethod(LinearMethodBase):
     ``quantize_`` stores the weight and its E8M0 scales preshuffled. Batches of
     at most ``PRESHUFFLE_MAX_M`` rows run the Triton preshuffled GEMM if AITER
     has a tuned config for (N, K). All other batches run the ASM ``gemm_a4w4``.
+
+    A weight update calls ``restore_weights_before_loading``, which gives the
+    BF16 shape back, loads, and then quantizes again into the same buffers.
     """
 
     PRESHUFFLE_MAX_M = 64
@@ -999,13 +1002,19 @@ class AiterMxfp4OnlineLinearMethod(LinearMethodBase):
             f"online MXFP4 needs a BF16 weight with N, K % 256 == 0, got {w.dtype} {n}x{k}"
         )
         w_q, w_s = _dynamic_mxfp4_quant_orig(w)
-        layer.weight = torch.nn.Parameter(
-            shuffle_weight(w_q.view(torch.uint8), layout=(16, 16)),
-            requires_grad=False,
-        )
-        layer.weight_scale = torch.nn.Parameter(
-            shuffle_scale(w_s.view(torch.uint8)), requires_grad=False
-        )
+        w_q = shuffle_weight(w_q.view(torch.uint8), layout=(16, 16))
+        w_s = shuffle_scale(w_s.view(torch.uint8))
+        packed = getattr(layer, "_mxfp4_packed", None)
+        if packed is None:
+            layer.weight_scale = torch.nn.Parameter(w_s, requires_grad=False)
+        else:
+            # Captured CUDA graphs read the buffers of the first quantization.
+            packed.copy_(w_q)
+            layer.weight_scale.copy_(w_s)
+            w_q = packed
+            layer._mxfp4_packed = None
+        # Keep the Parameter and its weight_loader for later weight updates.
+        layer.weight.data = w_q
         layer.mxfp4_preshuffle_tuned = _get_config(
             cls.PRESHUFFLE_MAX_M, n, k // 2, True
         )[1]
@@ -1013,6 +1022,17 @@ class AiterMxfp4OnlineLinearMethod(LinearMethodBase):
 
     def create_weights(self, *args, **kwargs):
         raise NotImplementedError("use quantize_() on a loaded BF16 linear")
+
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if layer.weight.dtype == torch.bfloat16:
+            return
+        # ponytail: the BF16 weight is not dequantized, so a weight update must
+        # load every quantized projection. Dequantize here to allow partial updates.
+        layer._mxfp4_packed = layer.weight.data
+        n, k_half = layer._mxfp4_packed.shape
+        layer.weight.data = torch.empty(
+            n, 2 * k_half, dtype=torch.bfloat16, device=layer.weight.device
+        )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if layer.weight.dtype == torch.bfloat16:
