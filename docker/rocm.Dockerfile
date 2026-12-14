@@ -496,7 +496,7 @@ ARG MOONCAKE_COMMIT="748af1a53dba2d57c110de0e7feb5613ddb8835b"
 # v0.1.14, the first release with tile-ai/tilelang#2919: v0.1.12's HIP stub gave extensions loaded
 # after `import tilelang` device properties in the pre-ROCm-6 layout (wrong warp size in AITER launches).
 ARG TILELANG_REPO="https://github.com/tile-ai/tilelang.git"
-ARG TILELANG_COMMIT="7e3bbf3703e769479757eb7ecec2f2626f3cd0a8"
+ARG TILELANG_COMMIT="640fdcae3cd93620e5fcf98d36ee0ef7e17ae1f1"
 
 ARG FHT_REPO="https://github.com/jeffdaily/fast-hadamard-transform.git"
 ARG FHT_BRANCH="rocm"
